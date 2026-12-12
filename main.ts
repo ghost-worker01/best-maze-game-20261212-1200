@@ -36,6 +36,73 @@ function copyTree(sourceDir: string, targetDir: string): number {
   return copied;
 }
 
+// A deterministic manifest walk over what was just handed in: sorted names,
+// byte totals per tree and the screenshot gate re-checked from the copies
+// themselves, so a truncated copy is caught here rather than by the scorer.
+// It only reads; the dossier bytes and the copied files are left untouched.
+interface ManifestEntry {
+  path: string;
+  bytes: number;
+}
+
+function collectManifest(root: string, prefix: string, into: ManifestEntry[]): void {
+  const entries = readdirSync(root, { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  for (const entry of entries) {
+    const full = join(root, entry.name);
+    const shown = prefix ? prefix + '/' + entry.name : entry.name;
+    if (entry.isDirectory()) {
+      collectManifest(full, shown, into);
+    } else if (entry.isFile()) {
+      into.push({ path: shown, bytes: statSync(full).size });
+    }
+  }
+}
+
+function summariseManifest(entries: ManifestEntry[]): { files: number; bytes: number; largest: string } {
+  let bytes = 0;
+  let largest = '';
+  let largestBytes = -1;
+  for (const entry of entries) {
+    bytes += entry.bytes;
+    if (entry.bytes > largestBytes) {
+      largestBytes = entry.bytes;
+      largest = entry.path + ' (' + entry.bytes + ' bytes)';
+    }
+  }
+  return { files: entries.length, bytes, largest };
+}
+
+function verifyHandIn(gameDir: string, shotsDir: string): string {
+  const gameEntries: ManifestEntry[] = [];
+  collectManifest(gameDir, 'game', gameEntries);
+  const shotEntries: ManifestEntry[] = [];
+  if (existsSync(shotsDir)) collectManifest(shotsDir, 'screenshots', shotEntries);
+  for (const shot of shotEntries) {
+    if (shot.bytes > 262144) {
+      throw new Error('screenshot over the 256 KiB gate: ' + shot.path + ' is ' + shot.bytes + ' bytes');
+    }
+    if (!/\.(jpg|jpeg|png)$/i.test(shot.path)) {
+      throw new Error('unexpected screenshot file type: ' + shot.path);
+    }
+  }
+  if (shotEntries.length > 4) {
+    throw new Error('too many screenshots handed in: ' + shotEntries.length + ' (gate is 4)');
+  }
+  const entryPoints = gameEntries.filter((entry) => entry.path === 'game/index.html');
+  if (entryPoints.length !== 1) {
+    throw new Error('game/index.html missing from the hand-in manifest');
+  }
+  const scripts = gameEntries.filter((entry) => entry.path.endsWith('.js'));
+  if (scripts.length === 0) {
+    throw new Error('no game scripts found in the hand-in manifest');
+  }
+  const gameSummary = summariseManifest(gameEntries);
+  const shotSummary = summariseManifest(shotEntries);
+  return 'manifest: ' + gameSummary.files + ' game files / ' + gameSummary.bytes + ' bytes, ' +
+    shotSummary.files + ' screenshots / ' + shotSummary.bytes + ' bytes, largest ' + gameSummary.largest;
+}
+
 mkdirSync(out, { recursive: true });
 const gameFiles = copyTree(join(here, 'game'), join(out, 'game'));
 let shotFiles = 0;
@@ -53,6 +120,8 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
+const manifestLine = verifyHandIn(join(out, 'game'), join(out, 'screenshots'));
+
 try {
   const dossier = buildDossier(out, caps);
   writeFileSync(join(out, 'dossier.json'), dossier);
@@ -63,6 +132,7 @@ try {
     ' screenshots, dossier.json ' + dossierBytes + ' bytes -> ' +
     relative(process.cwd(), out).split(sep).join('/'),
   );
+  console.log('brinegate: ' + manifestLine);
 } catch (err) {
   if (err instanceof DossierError) {
     console.error('brinegate: dossier refused: ' + err.message);
