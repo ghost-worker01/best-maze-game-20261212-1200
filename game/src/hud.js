@@ -6,6 +6,7 @@ import { DEPTHS, MAP_BOX, PALETTE, TOOLS, formatClock, formatTime } from './conf
 import { cellKey, findPath, wallCount } from './maze.js';
 import { chartedPct, isFlooded, lockedGateCells, playerCell } from './world.js';
 import { bigNumber, drawHeart, drawKeyIcon, drawPearl, drawRelic, label, meter, panel, pill } from './art.js';
+import { accessiblePalette, pulseRate, transformColour } from './access.js';
 
 export const TOOL_ZONES = TOOLS.map((tool, i) => ({ id: tool.id, x: 818 + i * 104, y: 580, w: 96, h: 44 }));
 
@@ -41,7 +42,9 @@ export function drawHeader(ctx, state, game) {
   if (game.muted) label(ctx, 'MUTED (M)', 1256, 22, 11, PALETTE.coral, 'right', 700);
 }
 
-export function drawMinimap(ctx, state) {
+export function drawMinimap(ctx, state, game) {
+  const accessPrefs = game ? game.access : null;
+  const palette = accessiblePalette(PALETTE, accessPrefs);
   panel(ctx, 802, 104, 454, 248, 'MAP — FILLS AS YOU WALK', PALETTE.tide);
   const pct = chartedPct(state);
   bigNumber(ctx, pct + '%', 1240, 122, 26, PALETTE.tide, 'right');
@@ -75,24 +78,25 @@ export function drawMinimap(ctx, state) {
   }
   for (const key of state.keys) {
     if (key.held || !state.explored.has(cellKey(key.x, key.y))) continue;
-    ctx.fillStyle = key.color;
+    ctx.fillStyle = transformColour(key.color, accessPrefs ? accessPrefs.colourMode : 'original');
     ctx.beginPath(); ctx.arc(ox + (key.x + 0.5) * cw, oy + (key.y + 0.5) * ch, 4.2, 0, Math.PI * 2); ctx.fill();
   }
   for (const gate of state.gates) {
     if (!state.explored.has(cellKey(gate.x, gate.y))) continue;
-    ctx.fillStyle = gate.open ? 'rgba(255,255,255,0.25)' : gate.color;
+    ctx.fillStyle = gate.open ? 'rgba(255,255,255,0.25)'
+      : transformColour(gate.color, accessPrefs ? accessPrefs.colourMode : 'original');
     ctx.fillRect(ox + gate.x * cw + 1, oy + gate.y * ch + 1, cw - 2, ch - 2);
   }
   for (const warden of state.wardens) {
     const wc = { x: Math.floor(warden.x), y: Math.floor(warden.y) };
     if (!state.explored.has(cellKey(wc.x, wc.y))) continue;
-    ctx.fillStyle = warden.mode === 'HUNTING' ? PALETTE.danger : '#9a86c8';
+    ctx.fillStyle = warden.mode === 'HUNTING' ? palette.danger : '#9a86c8';
     ctx.beginPath(); ctx.arc(ox + warden.x * cw, oy + warden.y * ch, 4.2, 0, Math.PI * 2); ctx.fill();
   }
-  ctx.fillStyle = PALETTE.jade;
+  ctx.fillStyle = palette.jade;
   ctx.fillRect(ox + state.exit.x * cw, oy + state.exit.y * ch, cw, ch);
-  label(ctx, 'EXIT →', ox + state.exit.x * cw - 6, oy + (state.exit.y + 1.6) * ch, 11, PALETTE.jade, 'right', 700);
-  const pulse = 0.5 + 0.5 * Math.sin(state.time * 5);
+  label(ctx, 'EXIT →', ox + state.exit.x * cw - 6, oy + (state.exit.y + 1.6) * ch, 11, palette.jade, 'right', 700);
+  const pulse = 0.5 + 0.5 * Math.sin(state.time * pulseRate(accessPrefs));
   ctx.fillStyle = '#ffffff';
   ctx.strokeStyle = PALETTE.gold;
   ctx.lineWidth = 2;

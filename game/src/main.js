@@ -10,9 +10,22 @@ import {
 } from './world.js';
 import { SoundBank } from './audio.js';
 import { attachInput, heldDirection, sprintHeld, toolAtPoint } from './input.js';
-import { drawMaze } from './render.js';
+import { drawMaze, mazeGeometry } from './render.js';
 import { drawFooter, drawHeader, drawKeysAndWardens, drawMinimap, drawOverlay, drawToolsAndLedger } from './hud.js';
 import { applyShot } from './shots.js';
+import {
+  createJournal, drawJournal, evaluateAchievements, journalAnchor, journalCombo,
+  journalFail, journalFinish, journalPickup, journalStep, journalSurgeSurvived,
+  journalToolUsed, journalWardenTouch, toggleJournal, turnJournalPage,
+} from './journal.js';
+import {
+  adjustTextScale, cycleColourMode, drawAccessBadge, drawAccessPanel, loadAccessPrefs,
+  shakeScale, toggleAccessPanel, toggleAltKeys, toggleCalmFlashes,
+} from './access.js';
+import {
+  createReplay, drawGhostTrail, drawReplayStrip, encodeReplay, replayMark,
+  replayRecord, replaySummaryLines, toggleGhostTrail,
+} from './replay.js';
 
 const params = new URLSearchParams(location.search);
 const seed = params.get('seed') || 'brinegate-1';
@@ -33,7 +46,20 @@ export class BrinegateGame {
     this.screen = shot ? 'play' : 'title';
     this.state = createRun(shot ? shotDepth : 0, seed);
     revealAround(this.state, this.state.start.x, this.state.start.y, 3);
-    if (shot) applyShot(this, shot);
+    // Journal, accessibility and route recording all start in their quiet
+    // state: nothing extra is drawn and no key behaves differently until the
+    // player summons a panel, which keeps screenshot states pixel-faithful.
+    this.access = loadAccessPrefs();
+    this.honourLedger = new Set();
+    this.journal = createJournal(this.state.depthIndex, this.state.depth.name);
+    this.replay = createReplay(this.state.depthIndex, this.state.start);
+    this.lastHonourBanner = null;
+    if (shot) {
+      this.access.panelOpen = false;
+      this.journal.open = false;
+      this.replay.ghostVisible = false;
+      applyShot(this, shot);
+    }
     this.lastStamp = performance.now();
     this.stepAccumulator = 0;
   }
@@ -43,6 +69,11 @@ export class BrinegateGame {
     this.state = createRun(index, seed);
     this.state.score = carried;
     this.state.started = true;
+    // A fresh depth gets a fresh page and a fresh route ring; honours already
+    // earned stay in the campaign ledger across every depth that follows.
+    this.journal = createJournal(index, this.state.depth.name);
+    this.replay = createReplay(index, this.state.start);
+    replayMark(this.replay, 'start', this.state.start, 0);
     this.screen = 'play';
     this.lastResult = null;
     revealAround(this.state, this.state.start.x, this.state.start.y, 3);
@@ -51,9 +82,62 @@ export class BrinegateGame {
     pushLog(this.state, 'Chart opened · EXIT marked · tide every ' + this.state.depth.tideCycle + 's', 'dim');
   }
 
+  noteHonours() {
+    const earned = evaluateAchievements(this.journal, this.honourLedger);
+    for (const honour of earned) {
+      this.lastHonourBanner = honour.name;
+      pushLog(this.state, '✦ Honour earned: ' + honour.name + ' — ' + honour.deed, 'gold');
+      replayMark(this.replay, 'honour', playerCell(this.state), this.state.time);
+    }
+    return earned;
+  }
+
+  onAccessKey(code) {
+    if (code === 'KeyJ') {
+      const open = toggleJournal(this.journal);
+      if (open) this.access.panelOpen = false;
+      return true;
+    }
+    if (code === 'KeyO') {
+      const open = toggleAccessPanel(this.access);
+      if (open) this.journal.open = false;
+      return true;
+    }
+    if (code === 'KeyG') {
+      const shown = toggleGhostTrail(this.replay);
+      pushLog(this.state, shown
+        ? 'Ghost trail shown — your route so far, oldest faintest'
+        : 'Ghost trail hidden — the chart is clean again', 'dim');
+      return true;
+    }
+    if (code === 'KeyC') {
+      const mode = cycleColourMode(this.access);
+      pushLog(this.state, 'Palette: ' + mode + ' (C cycles, O explains)', 'dim');
+      return true;
+    }
+    if (code === 'KeyF') {
+      const calm = toggleCalmFlashes(this.access);
+      pushLog(this.state, calm ? 'Calm flashes on — shake softened' : 'Calm flashes off', 'dim');
+      return true;
+    }
+    if (code === 'KeyY') {
+      const alt = toggleAltKeys(this.access);
+      pushLog(this.state, alt
+        ? 'Alternative keys on — H/I/K/L and the numpad also walk'
+        : 'Alternative keys off — WASD and arrows only', 'dim');
+      return true;
+    }
+    if (code === 'BracketRight') { adjustTextScale(this.access, 1); return true; }
+    if (code === 'BracketLeft') { adjustTextScale(this.access, -1); return true; }
+    if (this.journal.open && code === 'Comma') { turnJournalPage(this.journal, -1); return true; }
+    if (this.journal.open && code === 'Period') { turnJournalPage(this.journal, 1); return true; }
+    return false;
+  }
+
   onKey(code) {
     this.sound.ensure();
     if (code === 'KeyM') { this.muted = !this.muted; this.sound.muted = this.muted; return; }
+    if (!shot && this.onAccessKey(code)) return;
     if (this.screen === 'title') {
       if (code === 'Enter' || code === 'Space') this.startDepth(0, false);
       return;
@@ -104,6 +188,9 @@ export class BrinegateGame {
   dropAnchor() {
     const pc = playerCell(this.state);
     this.state.anchor = { ...pc };
+    journalAnchor(this.journal, pc, this.state.time);
+    replayMark(this.replay, 'anchor', pc, this.state.time);
+    this.noteHonours();
     pushLog(this.state, '⚓ Anchor dropped — rope (3) recalls you here', 'gold');
     this.sound.chalk();
   }
@@ -117,6 +204,12 @@ export class BrinegateGame {
       return;
     }
     const pc = playerCell(state);
+    if (tool === 'chalk' && state.chalk.some((m) => m.x === pc.x && m.y === pc.y)) {
+      pushLog(state, 'This junction is already chalked', 'dim');
+      return;
+    }
+    journalToolUsed(this.journal, tool, state.time);
+    replayMark(this.replay, tool, pc, state.time);
     if (tool === 'flare') {
       state.inventory.flare--;
       const fresh = revealAround(state, pc.x, pc.y, 6);
@@ -141,7 +234,9 @@ export class BrinegateGame {
       state.invulnerable = Math.max(state.invulnerable, 1.2);
       pushBanner(state, '⚓ ROPE RECALL', 'Back at your anchor — the chart remembers the way', 'jade', 2.2);
       this.sound.rope();
+      replayRecord(this.replay, state.anchor, state.time);
     }
+    this.noteHonours();
   }
 
   award(points, x, y, text, color = PALETTE.gold) {
@@ -160,6 +255,8 @@ export class BrinegateGame {
         state.bestCombo = Math.max(state.bestCombo, state.combo);
         const points = SCORE.pearl * state.combo;
         this.award(points, pc.x + 0.5, pc.y, '+' + points + ' ×' + state.combo, PALETTE.parchment);
+        journalPickup(this.journal, 'pearl', 'pearl gathered at combo ×' + state.combo, state.time);
+        journalCombo(this.journal, state.combo);
         this.sound.pearl(state.combo);
       }
     }
@@ -171,6 +268,8 @@ export class BrinegateGame {
         pushBanner(state, '🗝 ' + key.name + ' FOUND',
           'The ' + key.gate + ' stands on the true route — ' + state.keysHeld + ' / 3 keys held', 'gold', 3.4);
         pushLog(state, key.name + ' found · ' + (3 - state.keysHeld) + ' keys still hiding', 'gold');
+        journalPickup(this.journal, 'key', key.name + ' found (' + state.keysHeld + '/3)', state.time);
+        replayMark(this.replay, 'key', pc, state.time);
         this.sound.key();
       }
     }
@@ -183,6 +282,8 @@ export class BrinegateGame {
         this.award(SCORE.gate, gate.x + 0.5, gate.y, '+' + SCORE.gate, gate.color);
         pushBanner(state, gate.gate + ' OPEN', state.gatesOpened + ' / 3 gates open — the EXIT draws closer', 'jade', 3);
         pushLog(state, gate.gate + ' ground open on its salt hinges', 'jade');
+        journalPickup(this.journal, 'gate', gate.gate + ' opened (' + state.gatesOpened + '/3)', state.time);
+        replayMark(this.replay, 'gate', { x: gate.x, y: gate.y }, state.time);
         this.sound.gate();
       } else if (near && !state.keys[gate.index].held && state.time - (gate.warnedAt || -9) > 4) {
         gate.warnedAt = state.time;
@@ -197,6 +298,8 @@ export class BrinegateGame {
         this.award(SCORE.relic, pc.x + 0.5, pc.y, '+' + SCORE.relic, '#c792ff');
         pushBanner(state, '✦ ' + relic.name.toUpperCase() + ' RECOVERED',
           'Relic ' + state.relicsTaken + ' / 3 — the drowned would want it back', 'gold', 3.2);
+        journalPickup(this.journal, 'relic', relic.name + ' recovered', state.time);
+        replayMark(this.replay, 'relic', pc, state.time);
         this.sound.relic();
       }
     }
@@ -206,6 +309,7 @@ export class BrinegateGame {
         state.oil = Math.min(100, state.oil + 38);
         this.award(SCORE.oil, pc.x + 0.5, pc.y, 'OIL +38%', '#ffb84c');
         pushLog(state, 'Lantern oil refilled to ' + Math.round(state.oil) + '%', 'dim');
+        journalPickup(this.journal, 'oil', 'lantern oil refilled', state.time);
         this.sound.pearl(2);
       }
     }
@@ -215,9 +319,11 @@ export class BrinegateGame {
         state.inventory.flare++;
         this.award(SCORE.flare, pc.x + 0.5, pc.y, 'FLARE +1', '#ffd166');
         pushLog(state, 'Flare picked up — press 1 to ink the dark', 'dim');
+        journalPickup(this.journal, 'flarePickup', 'spare flare gathered', state.time);
         this.sound.pearl(3);
       }
     }
+    this.noteHonours();
     if (pc.x === state.exit.x && pc.y === state.exit.y) {
       if (state.gatesOpened >= 3) this.finishDepth(false);
       else pushLog(state, 'The EXIT arch is sealed until all 3 gates stand open', 'danger');
@@ -237,6 +343,8 @@ export class BrinegateGame {
     pushBanner(state, '⚠ ' + warden.name + ' CAUGHT YOU',
       state.hearts > 0 ? state.hearts + ' hearts left — recalled to your anchor' : 'No hearts left', 'danger', 3);
     pushLog(state, warden.name + ' touched you · −250 · combo broken', 'danger');
+    journalWardenTouch(this.journal, warden.name, state.hearts, state.time);
+    replayMark(this.replay, 'warden', playerCell(state), state.time);
     this.sound.hurt();
     if (state.hearts <= 0) { this.failDepth('The wardens took the last of your hearts.'); return; }
     state.player.x = state.anchor.x + 0.5;
@@ -246,7 +354,13 @@ export class BrinegateGame {
 
   failDepth(reason) {
     this.state.failed = true;
-    this.lastResult = { reason };
+    journalFail(this.journal, reason, this.state.time);
+    replayMark(this.replay, 'lost', playerCell(this.state), this.state.time);
+    this.lastResult = {
+      reason,
+      journalEvents: this.journal.events.length,
+      routeExport: encodeReplay(this.replay),
+    };
     this.screen = 'fail';
     this.sound.fail();
   }
@@ -262,14 +376,24 @@ export class BrinegateGame {
     this.campaignScore = state.score;
     const grade = gradeFor(state.time / state.depth.par, state.hits, chartedPct(state));
     this.campaign[state.depthIndex] = { grade, time: state.time, score: depthScore };
-    this.lastResult = { grade, depthScore, campaignScore: this.campaignScore };
+    journalFinish(this.journal, state.time, state.depth.par, state.hits);
+    replayMark(this.replay, 'exit', state.exit, state.time);
+    if (!fromShot) this.noteHonours();
+    this.lastResult = {
+      grade,
+      depthScore,
+      campaignScore: this.campaignScore,
+      honours: this.honourLedger.size,
+      routeLines: replaySummaryLines(this.replay, state.solution.length, state.depth.par, state.time),
+      routeExport: encodeReplay(this.replay),
+    };
     this.screen = state.depthIndex >= DEPTHS.length - 1 ? 'campaign' : 'clear';
     if (!fromShot) this.sound.clear();
   }
 
   movePlayer(dt) {
     const state = this.state;
-    const dir = heldDirection(this.held);
+    const dir = heldDirection(this.held, this.access);
     let vx = dir.dx;
     let vy = dir.dy;
     if (vx || vy) state.autoPath = [];
@@ -283,7 +407,7 @@ export class BrinegateGame {
     }
     const pc = playerCell(state);
     const flooded = isFlooded(state, pc.x, pc.y);
-    const sprinting = sprintHeld(this.held) && state.stamina > 1 && (vx || vy);
+    const sprinting = sprintHeld(this.held, this.access) && state.stamina > 1 && (vx || vy);
     let speed = 4.35 * (flooded ? 0.52 : 1) * (sprinting ? 1.48 : 1);
     if (sprinting) state.stamina = Math.max(0, state.stamina - 26 * dt);
     else state.stamina = Math.min(100, state.stamina + 17 * dt);
@@ -352,8 +476,11 @@ export class BrinegateGame {
       },
       () => {
         pushLog(state, 'The tide ebbs · surge survived (+' + (state.surgesSurvived * 100) + ')', 'jade');
+        journalSurgeSurvived(this.journal, state.time);
+        replayMark(this.replay, 'tide', playerCell(state), state.time);
         this.award(100, state.player.x, state.player.y - 0.5, '+100 SURVIVED', PALETTE.jade);
         this.sound.calm();
+        this.noteHonours();
       });
     this.movePlayer(dt);
     const pc = playerCell(state);
@@ -365,6 +492,13 @@ export class BrinegateGame {
         state.visited.add(key);
         state.trail.push({ ...pc });
       }
+      const here = cellAt(state.maze, pc.x, pc.y);
+      const wallFaces = (here.walls.n ? 1 : 0) + (here.walls.e ? 1 : 0) +
+        (here.walls.s ? 1 : 0) + (here.walls.w ? 1 : 0);
+      journalStep(this.journal, pc, wallFaces === 3,
+        state.explored.size, state.maze.cols * state.maze.rows);
+      replayRecord(this.replay, pc, state.time);
+      if (state.steps % 25 === 0) this.noteHonours();
     }
     const fresh = revealAround(state, pc.x, pc.y, state.oil > 0 ? 3 : 1);
     if (fresh > 0) {
@@ -392,15 +526,26 @@ export class BrinegateGame {
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, VIEW.width, VIEW.height);
     if (state.shake > 0) {
-      ctx.translate(Math.sin(state.time * 70) * state.shake * 9, Math.cos(state.time * 83) * state.shake * 7);
+      const calm = shakeScale(this.access);
+      ctx.translate(Math.sin(state.time * 70) * state.shake * 9 * calm,
+        Math.cos(state.time * 83) * state.shake * 7 * calm);
     }
     drawHeader(ctx, state, this);
     drawMaze(ctx, state, this);
-    drawMinimap(ctx, state);
+    // The ghost trail, journal and accessibility panel draw only after the
+    // player summons them; with every toggle off this frame is the original.
+    if (!shot) drawGhostTrail(ctx, this.replay, mazeGeometry(state));
+    drawMinimap(ctx, state, this);
     drawKeysAndWardens(ctx, state);
     drawToolsAndLedger(ctx, state);
     drawFooter(ctx, state);
     drawOverlay(ctx, state, this);
+    if (!shot) {
+      drawReplayStrip(ctx, this.replay, state.solution.length, state.depth.par, state.time);
+      drawAccessBadge(ctx, this.access);
+      drawJournal(ctx, this.journal, this.honourLedger);
+      drawAccessPanel(ctx, this.access);
+    }
     ctx.restore();
   }
 
